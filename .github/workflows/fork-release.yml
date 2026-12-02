@@ -134,7 +134,8 @@ jobs:
           if ! timeout 1800 apt-get install -y --no-install-recommends \
             ca-certificates curl git jq file xz-utils python3 \
             build-essential pkg-config libclang-dev \
-            libgtk-3-dev libappindicator3-dev librsvg2-dev \
+            libgtk-3-dev libasound2-dev libfontconfig1-dev libudev-dev \
+            libappindicator3-dev librsvg2-dev \
             patchelf libssl-dev > /tmp/apt-install.log 2>&1; then
             tail -n 8 /tmp/apt-install.log | tr '\n' '|' >&2
             echo "::error title=apt-install::$(tail -n 8 /tmp/apt-install.log | tr '\n' '|')"
