@@ -422,10 +422,19 @@ jobs:
           set -uo pipefail
           pkg=${deb_package:-readest}
           if [ -z "$(dpkg -L "$pkg" 2>/dev/null | head -1)" ]; then
-            echo "::error::package $pkg not found via dpkg -L"
+            echo "::error title=pkg::package $pkg not found via dpkg -L"
             dpkg -l | tail -20
             exit 1
           fi
+          # The CEF deb ships libcef.so beside the launcher under
+          # /usr/share/Readest; the loader finds it through the ld.so.conf.d
+          # snippet + ldconfig that postinst sets up, and postinst may not
+          # have completed fully inside this container (dpkg -i tolerated a
+          # nonzero exit). Refresh the cache before judging resolution — a
+          # real machine's postinst would have done exactly this.
+          ldconfig 2>/dev/null || true
+          echo "::notice title=ldcache::libcef entries in cache: $(ldconfig -p 2>/dev/null | grep -c libcef.so || true)"
+          echo "::notice title=rpath::$(objdump -p /usr/bin/readest 2>/dev/null | grep -E 'RPATH|RUNPATH' | tr '\n' '|')|ld.so.conf.d: $(cat /etc/ld.so.conf.d/* 2>/dev/null | tr '\n' ' ')"
           missing=0
           while read -r f; do
             [ -f "$f" ] || continue
