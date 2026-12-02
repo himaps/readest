@@ -85,6 +85,12 @@ jobs:
       contents: read
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
+    # Container jobs default to the container's /bin/sh (dash on focal),
+    # where `set -o pipefail` is an illegal option and dies with exit 2 at
+    # the first line. Force bash for every run step of this job.
+    defaults:
+      run:
+        shell: bash
     container:
       # focal == the Kylin V10 SP1 baseline (same glibc 2.31, same package
       # names), so nothing we compile asks the target system for a newer
@@ -249,6 +255,11 @@ jobs:
       contents: write
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
+    # Same as build-kylin-deb: force bash (dash chokes on pipefail, and the
+    # ldd gate uses process substitution).
+    defaults:
+      run:
+        shell: bash
     container:
       # Real Kylin V10 SP1 arm64 package environment, built from the public
       # Kylin apt archive (focal lineage, glibc 2.31). Pinned dated tag:
