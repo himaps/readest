@@ -43,6 +43,8 @@ jobs:
     outputs:
       tag: ${{ steps.rel.outputs.tag }}
       version: ${{ steps.rel.outputs.version }}
+      kylin_present: ${{ steps.rel.outputs.kylin_present }}
+      windows_present: ${{ steps.rel.outputs.windows_present }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: create or reuse the release
@@ -56,14 +58,29 @@ jobs:
           if ! gh release view "$tag" --json id -q .id >/dev/null 2>&1; then
             gh release create "$tag" \
               --title "Readest ${version} (Kylin V10 SP1 arm64 + Windows x64)" \
-              --notes "Fork build of Readest ${version}: kylin-v10-sp1-glibc2.31-aarch64 deb and Windows x64 installer + portable."
+              --notes "Fork build of Readest ${version}: kylin-v10sp1-glibc2.31-aarch64 deb and Windows x64 installer + portable."
           fi
+          # Idempotence: a retag for the same version only rebuilds the legs
+          # whose final asset is missing. Delete the asset on the release to
+          # force a rebuild.
+          assets=$(gh release view "$tag" --json assets -q '.assets[].name')
+          kylin_present=false
+          windows_present=false
+          case "$assets" in
+            *"Readest_${version}_kylin-v10sp1-aarch64.deb"*) kylin_present=true ;;
+          esac
+          case "$assets" in
+            *"Readest_${version}_x64-setup.exe"*) windows_present=true ;;
+          esac
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "kylin_present=$kylin_present" >> "$GITHUB_OUTPUT"
+          echo "windows_present=$windows_present" >> "$GITHUB_OUTPUT"
 
   # ---- Kylin V10 SP1 (glibc 2.31) aarch64 deb ------------------------------
   build-kylin-deb:
     needs: prepare-release
+    if: needs.prepare-release.outputs.kylin_present == 'false'
     permissions:
       contents: read
     runs-on: ubuntu-24.04-arm
@@ -227,6 +244,7 @@ jobs:
   # ---- verify in a real Kylin V10 SP1 package environment ------------------
   verify-kylin-deb:
     needs: [prepare-release, build-kylin-deb]
+    if: ${{ !cancelled() && needs.build-kylin-deb.result == 'success' }}
     permissions:
       contents: write
     runs-on: ubuntu-24.04-arm
@@ -358,6 +376,7 @@ jobs:
   # ---- Windows x64 ----------------------------------------------------------
   build-windows-x64:
     needs: prepare-release
+    if: needs.prepare-release.outputs.windows_present == 'false'
     permissions:
       contents: write
     runs-on: windows-latest
