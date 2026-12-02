@@ -249,16 +249,31 @@ jobs:
       - name: verify the deb payload and its glibc baseline
         run: |
           set -euo pipefail
-          deb=$(ls target/release/bundle/deb/readest_*_*.deb | head -1)
-          [ -f "$deb" ] || { echo "::error::deb not found in target/release/bundle/deb"; exit 1; }
+          # Glob loosely: the CEF bundler's product name casing is not ours
+          # to assume, and a bare `ls` with no match exits 2 under set -e
+          # before any annotation could fire (fork12).
+          deb=$(ls target/release/bundle/deb/*.deb 2>/dev/null | head -1 || true)
+          if [ -z "$deb" ]; then
+            echo "::error title=no-deb::no .deb under target/release/bundle/deb: $(ls target/release/bundle/deb/ 2>/dev/null | tr '\n' '|')"
+            exit 1
+          fi
           echo "deb=$deb" >> "$GITHUB_ENV"
           rm -rf /tmp/payload && mkdir /tmp/payload
-          dpkg-deb -R "$deb" /tmp/payload
-          # payload self-check: the app binary and the CEF runtime must exist
-          find /tmp/payload/usr/bin -maxdepth 1 -type f | grep -q . \
-            || { echo "::error::app binary missing from the deb payload"; exit 1; }
-          find /tmp/payload -name 'libcef.so' | grep -q . \
-            || { echo "::error::libcef.so missing from the deb payload"; exit 1; }
+          if ! dpkg-deb -R "$deb" /tmp/payload > /tmp/dpkg-deb.log 2>&1; then
+            echo "::error title=dpkg-deb::$(tail -n 3 /tmp/dpkg-deb.log | tr '\n' '|')"
+            exit 1
+          fi
+          # payload self-check via `find -quit` + captured variable, not
+          # `grep -q` on a pipe (SIGPIPE kills the producer, the guide's
+          # pipefail trap)
+          if [ -z "$(find /tmp/payload/usr/bin -maxdepth 1 -type f -print -quit)" ]; then
+            echo "::error title=payload::app binary missing from the deb payload"
+            exit 1
+          fi
+          if [ -z "$(find /tmp/payload -name 'libcef.so' -print -quit)" ]; then
+            echo "::error title=payload::libcef.so missing from the deb payload"
+            exit 1
+          fi
           # glibc gate: no ELF in the package may require GLIBC above 2.31
           # (the focal/Kylin V10 SP1 baseline). objdump is from binutils,
           # already installed via build-essential.
@@ -293,7 +308,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: kylin-v10sp1-aarch64-deb
-          path: target/release/bundle/deb/readest_*_*.deb
+          path: target/release/bundle/deb/*.deb
           retention-days: 1
           if-no-files-found: error
 
