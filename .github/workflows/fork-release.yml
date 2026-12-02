@@ -265,9 +265,10 @@ jobs:
           fi
           # payload self-check via `find -quit` + captured variable, not
           # `grep -q` on a pipe (SIGPIPE kills the producer, the guide's
-          # pipefail trap)
-          if [ -z "$(find /tmp/payload/usr/bin -maxdepth 1 -type f -print -quit)" ]; then
-            echo "::error title=payload::app binary missing from the deb payload"
+          # pipefail trap). The CEF deb keeps the launcher under
+          # /usr/share/Readest (not /usr/bin), so search the whole payload.
+          if [ -z "$(find /tmp/payload -type f -iname 'readest' -print -quit)" ]; then
+            echo "::error title=payload::launcher missing; payload layout: $(find /tmp/payload -maxdepth 4 -type d 2>/dev/null | head -15 | tr '\n' '|')"
             exit 1
           fi
           if [ -z "$(find /tmp/payload -name 'libcef.so' -print -quit)" ]; then
