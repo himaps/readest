@@ -218,11 +218,14 @@ jobs:
           # (10 per level; GitHub caps a step at 10, identical ones merge,
           # hence the unique L-from-end titles) — the pdfcraft kylin
           # workflow's pattern. The full log stays in the failure artifact.
+          # `|| rc=$?` keeps the failing pipeline out of set -e's reach, so
+          # the annotation block below actually runs (with plain set -e the
+          # script died at the pipeline before emitting anything — fork9).
           set -o pipefail
+          rc=0
           pnpm tauri build --bundles deb \
             --config '{"bundle":{"createUpdaterArtifacts":false}}' 2>&1 \
-            | tee /tmp/tauri-build.log
-          rc=$?
+            | tee /tmp/tauri-build.log || rc=$?
           if [ "$rc" -ne 0 ]; then
             sleep 1
             tail -n 30 /tmp/tauri-build.log > /tmp/tauri-tail.txt
