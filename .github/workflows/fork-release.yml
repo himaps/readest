@@ -211,10 +211,26 @@ jobs:
           cd apps/readest-app
           # createUpdaterArtifacts=false: this fork has no updater signing key.
           # --bundles deb: the only Linux target this fork ships.
+          # On failure the last 30 lines go out as annotations (10 per level;
+          # GitHub caps a step at 10, identical ones merge, hence the
+          # unique L-from-end titles) — the pdfcraft kylin workflow's
+          # pattern. The full log stays in the failure artifact.
           if ! pnpm tauri build --bundles deb \
             --config '{"bundle":{"createUpdaterArtifacts":false}}' \
             > >(tee /tmp/tauri-build.log >&2); then
-            echo "::error title=tauri-build::$(tail -n 12 /tmp/tauri-build.log | tr '\n' '|')"
+            tail -n 30 /tmp/tauri-build.log > /tmp/tauri-tail.txt
+            total=$(wc -l < /tmp/tauri-tail.txt)
+            i=0
+            while IFS= read -r line; do
+              i=$((i + 1))
+              from_end=$((total - i + 1))
+              if [ "$from_end" -le 10 ]; then kind=error
+              elif [ "$from_end" -le 20 ]; then kind=warning
+              else kind=notice
+              fi
+              printf '::%s title=tauri-build L%d-from-end::%s\n' "$kind" "$from_end" \
+                "$(printf '%s' "$line" | cut -c1-300)"
+            done < /tmp/tauri-tail.txt
             exit 1
           fi
 
