@@ -440,7 +440,14 @@ jobs:
             [ -f "$f" ] || continue
             # ELF magic check without `file` (dpkg -L lists data files too)
             [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] || continue
-            out=$(ldd "$f" 2>/dev/null || true)
+            # ldd does not canonicalize symlinks, so $ORIGIN resolves against
+            # the symlink's dir (/usr/bin) instead of the launcher's real dir
+            # (/usr/share/Readest) and libcef.so is reported missing
+            # spuriously. Official packaging = symlink + $ORIGIN RUNPATH
+            # (confirmed by unpacking the official release deb); at execve
+            # time the kernel resolves the link, so inspect the real file.
+            real=$(readlink -f "$f" 2>/dev/null || echo "$f")
+            out=$(ldd "$real" 2>/dev/null || true)
             case "$out" in
               *"not found"*)
                 echo "::error::$f: $(echo "$out" | grep 'not found' | tr '\n' ' ')"
@@ -463,7 +470,7 @@ jobs:
           cp "$deb" "$asset"
           release_id=$(curl -sSf -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/$TAG" \
-            | jq -r '.id')
+            | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
           # uploads.github.com multipart upload, retried against transient errors
           for i in 1 2 3 4 5; do
             code=$(curl -sSf -o /dev/null -w '%{http_code}' \
