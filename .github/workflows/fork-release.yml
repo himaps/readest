@@ -115,7 +115,16 @@ jobs:
           deb http://security.ubuntu.com/ubuntu/ focal-security main restricted universe multiverse
           EOF
           printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "3";\nAcquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99-ci
-          if ! timeout 900 apt-get update > /tmp/apt-update.log 2>&1; then
+          ok=false
+          for attempt in 1 2 3 4; do
+            if timeout 900 apt-get update > /tmp/apt-update.log 2>&1; then
+              ok=true
+              break
+            fi
+            echo "::warning title=apt-update-retry::$attempt failed: $(tail -n 3 /tmp/apt-update.log | tr '\n' '|')"
+            sleep 20
+          done
+          if [ "$ok" != true ]; then
             tail -n 8 /tmp/apt-update.log | tr '\n' '|' >&2
             echo "::error title=apt-update::$(tail -n 8 /tmp/apt-update.log | tr '\n' '|')"
             exit 1
@@ -131,6 +140,13 @@ jobs:
           fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # In the container the workspace mount is owned by a different uid
+      # than the step user (root), and git refuses to operate on it without
+      # this (the manual submodule step below would die on "dubious
+      # ownership"). Same fix as the pdfcraft kylin workflow.
+      - name: trust the checkout directory for git
+        run: git config --global --add safe.directory '*'
 
       - name: initialize git submodules
         run: git submodule update --init --recursive
@@ -247,6 +263,18 @@ jobs:
           path: target/release/bundle/deb/readest_*_*.deb
           retention-days: 1
           if-no-files-found: error
+
+      - name: upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kylin-build-logs
+          path: |
+            /tmp/apt-update.log
+            /tmp/apt-install.log
+            /tmp/tauri-build.log
+          if-no-files-found: ignore
+          retention-days: 3
 
   # ---- verify in a real Kylin V10 SP1 package environment ------------------
   verify-kylin-deb:
