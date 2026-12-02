@@ -1,0 +1,390 @@
+# Fork-only release build.
+#
+# Deliberately minimal. Upstream's release.yml builds every platform; this
+# fork only needs:
+#   - a deb that runs on Kylin V10 SP1 (glibc 2.31, Ubuntu 20.04 baseline)
+#     on aarch64, and
+#   - the Windows x64 NSIS installer (+ the exe as a portable binary).
+# Android, macOS, Linux x86_64, AppImage, docker, nix and nightly builds are
+# intentionally absent to keep Actions usage low.
+#
+# The deb is compiled inside an ubuntu:20.04 container on a native arm64
+# runner, so every binary we build caps at GLIBC_2.31 (the Kylin V10 SP1
+# baseline; the bundled CEF distribution is gated by a symbol scan). The deb
+# is then installed in a real Kylin V10 SP1 package environment
+# (ghcr.io/distrotwin/kylin, pinned tag) behind a zero-upgrade assertion and
+# an ldd gate before it is attached to the release.
+#
+# The deb's bundle.depends (tauri.conf.json: libgtk-3-0 libnss3 libgbm1
+# libasound2 libudev1 libxkbcommon-x11-0) all exist under those names on
+# focal, which is the Kylin V10 SP1 lineage.
+name: Fork Release (Kylin V10 SP1 arm64 + Windows x64)
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions: read-all
+
+concurrency:
+  group: fork-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The CEF tauri CLI rev pinned by upstream release.yml.
+  CEF_CLI_REV: 6beeb209b5514f597a26f48b7a5b9fe4c59b5f12
+
+jobs:
+  prepare-release:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.rel.outputs.tag }}
+      version: ${{ steps.rel.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: create or reuse the release
+        id: rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r '.version' apps/readest-app/package.json)
+          tag="v${version}"
+          if ! gh release view "$tag" --json id -q .id >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --title "Readest ${version} (Kylin V10 SP1 arm64 + Windows x64)" \
+              --notes "Fork build of Readest ${version}: kylin-v10-sp1-glibc2.31-aarch64 deb and Windows x64 installer + portable."
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # ---- Kylin V10 SP1 (glibc 2.31) aarch64 deb ------------------------------
+  build-kylin-deb:
+    needs: prepare-release
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    container:
+      # focal == the Kylin V10 SP1 baseline (same glibc 2.31, same package
+      # names), so nothing we compile asks the target system for a newer
+      # glibc than it has.
+      image: ubuntu:20.04
+    steps:
+      # Cloud runners sit on Azure: the default archive mirror is fast, and
+      # focal has passed its standard-support window, so its Release file
+      # must not be judged expired (Acquire::Check-Valid-Until).
+      - name: apt setup and build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "3";\nAcquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99-ci
+          timeout 900 apt-get update
+          timeout 1200 apt-get install -y --no-install-recommends \
+            ca-certificates curl git jq file xz-utils python3 \
+            build-essential pkg-config libclang-dev \
+            libgtk-3-dev libappindicator3-dev librsvg2-dev \
+            patchelf libssl-dev
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: initialize git submodules
+        run: git submodule update --init --recursive
+
+      - name: setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: setup node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: 22
+
+      - name: install Rust stable
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          key: kylin-v10sp1-arm64-cargo
+
+      - name: install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: copy pdfjs-dist and simplecc-dist to public directory
+        run: pnpm --filter @readest/readest-app setup-vendors
+
+      - name: create .env.local file for Next.js
+        run: |
+          # No analytics/supabase/sentry secrets on this fork on purpose.
+          echo "NEXT_PUBLIC_APP_PLATFORM=tauri" >> .env.local
+          cp .env.local apps/readest-app/.env.local
+
+      # Same reason as upstream release.yml: the npm cli-cef bundles a broken
+      # quick-sharun fork; build the CLI from readest/tauri instead.
+      - name: install the CEF tauri CLI from readest/tauri
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          marker="$HOME/.cargo/bin/.cargo-tauri-rev"
+          if [ -x "$HOME/.cargo/bin/cargo-tauri" ] && [ "$(cat "$marker" 2>/dev/null)" = "$CEF_CLI_REV" ]; then
+            echo "cargo-tauri at $CEF_CLI_REV already installed"
+            exit 0
+          fi
+          cargo install tauri-cli --git https://github.com/readest/tauri --rev "$CEF_CLI_REV" --locked --force
+          echo "$CEF_CLI_REV" > "$marker"
+
+      - name: build the deb (CEF runtime, glibc 2.31 baseline)
+        env:
+          TAURI_CEF_CARGO: '1'
+          NODE_OPTIONS: '--max-old-space-size=8192'
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd apps/readest-app
+          # createUpdaterArtifacts=false: this fork has no updater signing key.
+          # --bundles deb: the only Linux target this fork ships.
+          pnpm tauri build --bundles deb \
+            --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: verify the deb payload and its glibc baseline
+        run: |
+          set -euo pipefail
+          deb=$(ls target/release/bundle/deb/readest_*_*.deb | head -1)
+          [ -f "$deb" ] || { echo "::error::deb not found in target/release/bundle/deb"; exit 1; }
+          echo "deb=$deb" >> "$GITHUB_ENV"
+          rm -rf /tmp/payload && mkdir /tmp/payload
+          dpkg-deb -R "$deb" /tmp/payload
+          # payload self-check: the app binary and the CEF runtime must exist
+          find /tmp/payload/usr/bin -maxdepth 1 -type f | grep -q . \
+            || { echo "::error::app binary missing from the deb payload"; exit 1; }
+          find /tmp/payload -name 'libcef.so' | grep -q . \
+            || { echo "::error::libcef.so missing from the deb payload"; exit 1; }
+          # glibc gate: no ELF in the package may require GLIBC above 2.31
+          # (the focal/Kylin V10 SP1 baseline). objdump is from binutils,
+          # already installed via build-essential.
+          python3 - <<'EOF'
+          import re, subprocess, sys
+          from pathlib import Path
+          bad = {}
+          for p in Path('/tmp/payload').rglob('*'):
+              if not p.is_file():
+                  continue
+              try:
+                  with open(p, 'rb') as f:
+                      if f.read(4) != b'\x7fELF':
+                          continue
+                  out = subprocess.run(['objdump', '-T', str(p)],
+                                       capture_output=True, text=True,
+                                       timeout=120).stdout
+              except Exception as e:
+                  print(f"::warning::could not scan {p}: {e}")
+                  continue
+              for v in set(re.findall(r'GLIBC_([0-9]+\.[0-9]+)', out)):
+                  if [int(x) for x in v.split('.')] > [2, 31]:
+                      bad.setdefault(str(p), set()).add(v)
+          if bad:
+              for p, vs in sorted(bad.items()):
+                  print(f"::error::{p} requires GLIBC {sorted(vs)} > 2.31")
+              sys.exit(1)
+          print("glibc gate passed: no ELF requires GLIBC above 2.31")
+          EOF
+
+      - name: upload the deb as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kylin-v10sp1-aarch64-deb
+          path: target/release/bundle/deb/readest_*_*.deb
+          retention-days: 1
+          if-no-files-found: error
+
+  # ---- verify in a real Kylin V10 SP1 package environment ------------------
+  verify-kylin-deb:
+    needs: [prepare-release, build-kylin-deb]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    container:
+      # Real Kylin V10 SP1 arm64 package environment, built from the public
+      # Kylin apt archive (focal lineage, glibc 2.31). Pinned dated tag:
+      # rolling tags can move across major versions.
+      image: ghcr.io/distrotwin/kylin:v10sp1-base-arm64-20260902
+    steps:
+      - name: download the deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: kylin-v10sp1-aarch64-deb
+
+      - name: install the deb with a zero-upgrade assertion
+        run: |
+          set -euo pipefail
+          deb=$(ls *.deb)
+          echo "installing $deb"
+          echo "deb_package=$(dpkg-deb -f "$deb" Package)" >> "$GITHUB_ENV"
+          dpkg-query -W -f='${Package}\t${Version}\t${db:Status-Abbrev}\n' 2>/dev/null | sort > /tmp/before.tsv || true
+          # postinst niceties (desktop database etc.) may miss tools in the
+          # base container; the payload and ldd checks below are the gates.
+          dpkg -i "$deb" || echo "::warning::dpkg -i exited nonzero; payload checks decide"
+          dpkg-query -W -f='${Package}\t${Version}\t${db:Status-Abbrev}\n' 2>/dev/null | sort > /tmp/after.tsv || true
+          python3 - <<'EOF'
+          import sys
+
+          def load(path):
+              out = {}
+              for line in open(path):
+                  parts = line.rstrip('\n').split('\t')
+                  if len(parts) == 3 and parts[0]:
+                      out[parts[0]] = (parts[1], parts[2].strip())
+              return out
+
+          before, after = load('/tmp/before.tsv'), load('/tmp/after.tsv')
+          problems = []
+          for pkg, (ver, st) in before.items():
+              if pkg not in after:
+                  problems.append(f"{pkg} was removed")
+              elif after[pkg] != (ver, st):
+                  problems.append(f"{pkg} changed: {ver} {st} -> {after[pkg][0]} {after[pkg][1]}")
+          if problems:
+              for p in problems:
+                  print("::error::zero-upgrade violated: " + p)
+              sys.exit(1)
+          print("zero-upgrade assertion passed: nothing was upgraded or replaced")
+          EOF
+
+      - name: ldd gate over every installed ELF
+        run: |
+          set -uo pipefail
+          pkg=${deb_package:-readest}
+          if [ -z "$(dpkg -L "$pkg" 2>/dev/null | head -1)" ]; then
+            echo "::error::package $pkg not found via dpkg -L"
+            dpkg -l | tail -20
+            exit 1
+          fi
+          missing=0
+          while read -r f; do
+            [ -f "$f" ] || continue
+            # ELF magic check without `file` (dpkg -L lists data files too)
+            [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] || continue
+            out=$(ldd "$f" 2>/dev/null || true)
+            case "$out" in
+              *"not found"*)
+                echo "::error::$f: $(echo "$out" | grep 'not found' | tr '\n' ' ')"
+                missing=1 ;;
+            esac
+          done < <(dpkg -L "$pkg")
+          [ "$missing" = 0 ] || exit 1
+          echo "ldd gate passed: every installed ELF resolves"
+
+      - name: attach the deb to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl; }
+          deb=$(ls *.deb)
+          asset="Readest_${VERSION}_kylin-v10sp1-aarch64.deb"
+          cp "$deb" "$asset"
+          release_id=$(curl -sSf -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/$TAG" \
+            | jq -r '.id')
+          # uploads.github.com multipart upload, retried against transient errors
+          for i in 1 2 3 4 5; do
+            code=$(curl -sSf -o /dev/null -w '%{http_code}' \
+              -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/vnd.debian.binary-package" \
+              --data-binary @"$asset" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?name=${asset}") && [ "$code" = 201 ] && break
+            echo "upload attempt $i returned ${code:-failure}; retrying"
+            sleep 20
+          done
+          [ "$code" = 201 ] || { echo "::error::failed to upload $asset (last status: ${code:-n/a})"; exit 1; }
+          echo "attached $asset to release $TAG"
+
+  # ---- Windows x64 ----------------------------------------------------------
+  build-windows-x64:
+    needs: prepare-release
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: initialize git submodules
+        run: git submodule update --init --recursive
+
+      - name: setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: setup node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: 22
+
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          key: windows-x64-cargo
+
+      - name: install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: copy pdfjs-dist and simplecc-dist to public directory
+        run: pnpm --filter @readest/readest-app setup-vendors
+
+      - name: create .env.local file for Next.js
+        shell: bash
+        run: |
+          echo "NEXT_PUBLIC_APP_PLATFORM=tauri" >> .env.local
+          cp .env.local apps/readest-app/.env.local
+
+      - name: build the NSIS installer
+        shell: bash
+        env:
+          NODE_OPTIONS: '--max-old-space-size=8192'
+        run: |
+          cd apps/readest-app
+          # createUpdaterArtifacts=false: no updater signing key on this fork.
+          # The plain release exe doubles as the portable binary, so one
+          # build yields both assets.
+          pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis \
+            --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: upload the installer and portable exe to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          setup=target/x86_64-pc-windows-msvc/release/bundle/nsis/Readest_${VERSION}_x64-setup.exe
+          if [ ! -f "$setup" ]; then
+            echo "::error::installer not found at $setup"
+            ls target/*/release/bundle/nsis 2>/dev/null || true
+            exit 1
+          fi
+          portable="Readest_${VERSION}_x64-portable.exe"
+          cp target/x86_64-pc-windows-msvc/release/readest.exe "$portable"
+          for i in 1 2 3 4 5; do
+            if gh release upload "$TAG" "$setup" "$portable" --clobber; then
+              echo "attached $setup and $portable to release $TAG"
+              exit 0
+            fi
+            echo "upload attempt $i failed; retrying"
+            sleep 20
+          done
+          exit 1
