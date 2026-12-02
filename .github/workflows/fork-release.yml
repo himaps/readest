@@ -97,22 +97,24 @@ jobs:
       # glibc than it has.
       image: ubuntu:20.04
     steps:
-      # Full component list (patchelf / libappindicator3-dev live in
-      # universe) from the public archive — azure.archive.ubuntu.com is a
-      # partial runner-image mirror that 404s on focal universe arm64.
-      # focal has passed its standard-support window, so its Release file
-      # must not be judged expired (Acquire::Check-Valid-Until). Failures
-      # are re-emitted as ::error:: annotations: job logs need auth to read,
-      # but check-run annotations are a public API.
+      # arm64 lives on ports.ubuntu.com, not archive.ubuntu.com (x86 only):
+      # the official ubuntu arm64 image ships ports sources and overwriting
+      # them with archive.* 404s the arm64 indexes (fork4: azure mirror 404,
+      # fork5: archive.ubuntu.com 404). Full component list — patchelf /
+      # libappindicator3-dev live in universe. focal has passed its
+      # standard-support window, so its Release file must not be judged
+      # expired (Acquire::Check-Valid-Until). Failures are re-emitted as
+      # ::error:: annotations: job logs need auth to read, but check-run
+      # annotations are a public API.
       - name: apt setup and build tools
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           set -euo pipefail
           cat > /etc/apt/sources.list <<'EOF'
-          deb http://archive.ubuntu.com/ubuntu/ focal main restricted universe multiverse
-          deb http://archive.ubuntu.com/ubuntu/ focal-updates main restricted universe multiverse
-          deb http://security.ubuntu.com/ubuntu/ focal-security main restricted universe multiverse
+          deb http://ports.ubuntu.com/ubuntu-ports/ focal main restricted universe multiverse
+          deb http://ports.ubuntu.com/ubuntu-ports/ focal-updates main restricted universe multiverse
+          deb http://ports.ubuntu.com/ubuntu-ports/ focal-security main restricted universe multiverse
           EOF
           printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "3";\nAcquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99-ci
           ok=false
