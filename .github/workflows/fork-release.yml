@@ -74,21 +74,37 @@ jobs:
       # glibc than it has.
       image: ubuntu:20.04
     steps:
-      # Cloud runners sit on Azure: the default archive mirror is fast, and
+      # Cloud runners sit on Azure: use the Azure mirror and enable the full
+      # component list (patchelf / libappindicator3-dev live in universe);
       # focal has passed its standard-support window, so its Release file
-      # must not be judged expired (Acquire::Check-Valid-Until).
+      # must not be judged expired (Acquire::Check-Valid-Until). Failures are
+      # re-emitted as ::error:: annotations: job logs need auth to read, but
+      # check-run annotations are a public API.
       - name: apt setup and build tools
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           set -euo pipefail
+          cat > /etc/apt/sources.list <<'EOF'
+          deb http://azure.archive.ubuntu.com/ubuntu/ focal main restricted universe multiverse
+          deb http://azure.archive.ubuntu.com/ubuntu/ focal-updates main restricted universe multiverse
+          deb http://security.ubuntu.com/ubuntu/ focal-security main restricted universe multiverse
+          EOF
           printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "3";\nAcquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99-ci
-          timeout 900 apt-get update
-          timeout 1200 apt-get install -y --no-install-recommends \
+          if ! timeout 900 apt-get update > /tmp/apt-update.log 2>&1; then
+            tail -n 8 /tmp/apt-update.log | tr '\n' '|' >&2
+            echo "::error title=apt-update::$(tail -n 8 /tmp/apt-update.log | tr '\n' '|')"
+            exit 1
+          fi
+          if ! timeout 1800 apt-get install -y --no-install-recommends \
             ca-certificates curl git jq file xz-utils python3 \
             build-essential pkg-config libclang-dev \
             libgtk-3-dev libappindicator3-dev librsvg2-dev \
-            patchelf libssl-dev
+            patchelf libssl-dev > /tmp/apt-install.log 2>&1; then
+            tail -n 8 /tmp/apt-install.log | tr '\n' '|' >&2
+            echo "::error title=apt-install::$(tail -n 8 /tmp/apt-install.log | tr '\n' '|')"
+            exit 1
+          fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -150,8 +166,12 @@ jobs:
           cd apps/readest-app
           # createUpdaterArtifacts=false: this fork has no updater signing key.
           # --bundles deb: the only Linux target this fork ships.
-          pnpm tauri build --bundles deb \
-            --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          if ! pnpm tauri build --bundles deb \
+            --config '{"bundle":{"createUpdaterArtifacts":false}}' \
+            > >(tee /tmp/tauri-build.log >&2); then
+            echo "::error title=tauri-build::$(tail -n 12 /tmp/tauri-build.log | tr '\n' '|')"
+            exit 1
+          fi
 
       - name: verify the deb payload and its glibc baseline
         run: |
@@ -232,9 +252,21 @@ jobs:
         run: |
           set -euo pipefail
           printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99-ci
-          timeout 900 apt-get update
-          timeout 1200 apt-get install -y \
-            libgtk-3-0 libnss3 libgbm1 libasound2 libudev1 libxkbcommon-x11-0
+          if ! timeout 900 apt-get update > /tmp/apt-update.log 2>&1; then
+            tail -n 8 /tmp/apt-update.log | tr '\n' '|' >&2
+            echo "::error title=kylin-apt-update::$(tail -n 8 /tmp/apt-update.log | tr '\n' '|')"
+            exit 1
+          fi
+          # libstdc++6 is a real ELF dependency of the launcher; declaring it
+          # in the deb too, so installation fails loudly instead of execve
+          # dying silently on systems whose glibc/libstdc++ are too old.
+          if ! timeout 1200 apt-get install -y \
+            libgtk-3-0 libnss3 libgbm1 libasound2 libudev1 libxkbcommon-x11-0 \
+            libstdc++6 > /tmp/apt-install.log 2>&1; then
+            tail -n 8 /tmp/apt-install.log | tr '\n' '|' >&2
+            echo "::error title=kylin-apt-install::$(tail -n 8 /tmp/apt-install.log | tr '\n' '|')"
+            exit 1
+          fi
 
       - name: install the deb with a zero-upgrade assertion
         run: |
