@@ -4,7 +4,9 @@
 # fork only needs:
 #   - a deb that runs on Kylin V10 SP1 (glibc 2.31, Ubuntu 20.04 baseline)
 #     on aarch64, and
-#   - the Windows x64 NSIS installer (+ the exe as a portable binary).
+#   - the Windows x64 NSIS installer (+ the exe as a portable binary). It
+#     needs Windows 10 or later: Rust's standard library and WebView2 have
+#     both left Windows 7 behind, so that exe cannot even load there.
 # Android, macOS, Linux x86_64, AppImage, docker, nix and nightly builds are
 # intentionally absent to keep Actions usage low.
 #
@@ -16,8 +18,8 @@
 # an ldd gate before it is attached to the release.
 #
 # The deb's bundle.depends (tauri.conf.json: libgtk-3-0 libnss3 libgbm1
-# libasound2 libudev1 libxkbcommon-x11-0) all exist under those names on
-# focal, which is the Kylin V10 SP1 lineage.
+# libasound2 libudev1 libxkbcommon-x11-0, plus libc6 (>= 2.31) and libstdc++6)
+# all exist under those names on focal, which is the Kylin V10 SP1 lineage.
 name: Fork Release (Kylin V10 SP1 arm64 + Windows x64)
 
 on:
@@ -43,6 +45,7 @@ jobs:
     outputs:
       tag: ${{ steps.rel.outputs.tag }}
       version: ${{ steps.rel.outputs.version }}
+      build: ${{ steps.rel.outputs.build }}
       kylin_present: ${{ steps.rel.outputs.kylin_present }}
       windows_present: ${{ steps.rel.outputs.windows_present }}
     steps:
@@ -60,22 +63,28 @@ jobs:
               --title "Readest ${version} (Kylin V10 SP1 arm64 + Windows x64)" \
               --notes "Fork build of Readest ${version}: kylin-v10sp1-glibc2.31-aarch64 deb and Windows x64 installer + portable."
           fi
-          # Idempotence: a retag for the same version only rebuilds the legs
-          # whose final asset is missing. Delete the asset on the release to
-          # force a rebuild.
-          assets=$(gh release view "$tag" --json assets -q '.assets[].name')
+          # Idempotence: every asset is uploaded with a label naming the
+          # commit it was built from. A retag for the same version rebuilds
+          # the legs whose asset came from another commit and replaces it;
+          # legs already built from this commit are skipped. Delete an asset
+          # to force its leg.
+          build="build-${GITHUB_SHA}"
+          labels=$(gh release view "$tag" --json assets -q '.assets[] | .name + " " + (.label // "")')
           kylin_present=false
           windows_present=false
-          case "$assets" in
-            *"Readest_${version}_kylin-v10sp1-aarch64.deb"*) kylin_present=true ;;
+          case "$labels" in
+            *"Readest_${version}_kylin-v10sp1-aarch64.deb ${build}"*) kylin_present=true ;;
           esac
-          case "$assets" in
-            *"Readest_${version}_x64-setup.exe"*) windows_present=true ;;
+          case "$labels" in
+            *"Readest_${version}_x64-setup.exe ${build}"*) windows_present=true ;;
           esac
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "kylin_present=$kylin_present" >> "$GITHUB_OUTPUT"
           echo "windows_present=$windows_present" >> "$GITHUB_OUTPUT"
+          echo "assets on $tag (name, build label):"
+          echo "${labels:-none}"
 
   # ---- Kylin V10 SP1 (glibc 2.31) aarch64 deb ------------------------------
   build-kylin-deb:
@@ -462,27 +471,42 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
           VERSION: ${{ needs.prepare-release.outputs.version }}
+          BUILD: ${{ needs.prepare-release.outputs.build }}
         run: |
           set -euo pipefail
           command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl; }
           deb=$(ls *.deb)
           asset="Readest_${VERSION}_kylin-v10sp1-aarch64.deb"
           cp "$deb" "$asset"
-          release_id=$(curl -sSf -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/$TAG" \
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          auth="Authorization: Bearer $GH_TOKEN"
+          release_id=$(curl -sSf -H "$auth" "$api/releases/tags/$TAG" \
             | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
-          # uploads.github.com multipart upload, retried against transient errors
+          # The upload API refuses a name that is already on the release, so
+          # an older build of the same asset has to go first. If the upload
+          # below then fails on every attempt the release is left without a
+          # deb; the next tag rebuilds it.
+          old_id=$(curl -sSf -H "$auth" "$api/releases/$release_id/assets?per_page=100" \
+            | ASSET="$asset" python3 -c 'import json, os, sys; print("".join(str(a["id"]) for a in json.load(sys.stdin) if a["name"] == os.environ["ASSET"]))')
+          if [ -n "$old_id" ]; then
+            curl -sSf -o /dev/null -X DELETE -H "$auth" "$api/releases/assets/$old_id"
+            echo "removed the previous $asset from release $TAG"
+          fi
+          # Raw-body upload to uploads.github.com, retried against transient
+          # errors. The label records the commit this deb was built from.
+          code=000
           for i in 1 2 3 4 5; do
-            code=$(curl -sSf -o /dev/null -w '%{http_code}' \
-              -X POST -H "Authorization: Bearer $GH_TOKEN" \
+            code=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -X POST -H "$auth" \
               -H "Content-Type: application/vnd.debian.binary-package" \
               --data-binary @"$asset" \
-              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?name=${asset}") && [ "$code" = 201 ] && break
-            echo "upload attempt $i returned ${code:-failure}; retrying"
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?name=${asset}&label=${BUILD}") || code=000
+            [ "$code" = 201 ] && break
+            echo "upload attempt $i returned $code; retrying"
             sleep 20
           done
-          [ "$code" = 201 ] || { echo "::error::failed to upload $asset (last status: ${code:-n/a})"; exit 1; }
-          echo "attached $asset to release $TAG"
+          [ "$code" = 201 ] || { echo "::error title=upload::failed to upload $asset (last status: $code)"; exit 1; }
+          echo "attached $asset (label $BUILD) to release $TAG"
 
   # ---- Windows x64 ----------------------------------------------------------
   build-windows-x64:
@@ -545,6 +569,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
           VERSION: ${{ needs.prepare-release.outputs.version }}
+          BUILD: ${{ needs.prepare-release.outputs.build }}
         run: |
           set -euo pipefail
           setup=target/x86_64-pc-windows-msvc/release/bundle/nsis/Readest_${VERSION}_x64-setup.exe
@@ -555,8 +580,10 @@ jobs:
           fi
           portable="Readest_${VERSION}_x64-portable.exe"
           cp target/x86_64-pc-windows-msvc/release/readest.exe "$portable"
+          # `name#label` sets each asset's label: the commit it was built from
+          # (see prepare-release). --clobber replaces the previous build.
           for i in 1 2 3 4 5; do
-            if gh release upload "$TAG" "$setup" "$portable" --clobber; then
+            if gh release upload "$TAG" "$setup#$BUILD" "$portable#$BUILD" --clobber; then
               echo "attached $setup and $portable to release $TAG"
               exit 0
             fi
