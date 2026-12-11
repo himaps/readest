@@ -642,8 +642,17 @@ pub fn run() {
         // user namespaces are restricted (Ubuntu 24.04+) that needs a
         // root-owned setuid chrome-sandbox, which only the deb installs:
         // Flatpak, Nix and unpacked builds would abort at startup instead.
-        let cef =
-            tauri_runtime_cef::Cef::default().sandbox(tauri_runtime_cef::SandboxPolicy::Disabled);
+        // The runtime's release default takes the cookie key from the OS secret
+        // store, and Kylin/UOS desktops usually run no gnome-keyring or KWallet
+        // daemon: the first launch then puts up a keyring-unlock dialog, or
+        // stalls on one that cannot appear. Chromium's built-in `basic` store
+        // (`--password-store=basic`) needs no daemon. It has to be asked for
+        // here: a release build clears that switch off its command line. The
+        // basic store encrypts with a public constant, so the cookie jar is
+        // not protected at rest; nothing else is encrypted either way.
+        let cef = tauri_runtime_cef::Cef::default()
+            .sandbox(tauri_runtime_cef::SandboxPolicy::Disabled)
+            .secret_storage(tauri_runtime_cef::SecretStorage::Mock);
         // `READEST_CDP_PORT=9222` starts CEF's DevTools protocol server on that
         // port, so a debugger or test driver can attach over the Chrome DevTools
         // Protocol on 127.0.0.1 (see docs/testing.md). The runtime refuses a
