@@ -755,6 +755,9 @@ jobs:
             Write-Annotation 'notice' 'webview2-runtime' "Fixed Version ${version} x64: $($files.Count) files, $size MB after the locale trim"
             # AppendAllText: UTF-8 on every PowerShell version (`>>` writes UTF-16 on 5.1)
             [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version`n")
+            # The runner's pwsh wrapper ends the step with $LASTEXITCODE, and
+            # robocopy's "files copied" is 1: say explicitly that this is a pass.
+            exit 0
           } catch {
             Write-Annotation 'error' 'stage-webview2' $_.Exception.Message
             exit 1
@@ -843,6 +846,7 @@ jobs:
             }
             Write-Output "installed to ${dir}"
             [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "dir=$dir`n")
+            exit 0
           } catch {
             $message = "$($_.Exception.Message)" -replace '[\r\n]+', ' | '
             Write-Output "::error title=install-check::$message"
@@ -901,6 +905,7 @@ jobs:
                 exit 1
               }
               Write-Output "smoke test passed: the app runs on $($webviews[0].ExecutablePath) ($($webviews.Count) browser processes)"
+              exit 0
             }
             finally {
               $hostProcess.Refresh()
@@ -948,6 +953,7 @@ jobs:
             try { $entries = $check.Entries.Count } finally { $check.Dispose() }
             $size = [math]::Round((Get-Item $zip).Length / 1MB)
             Write-Output "portable zip: ${zip} (${entries} entries, $size MB)"
+            exit 0
           } catch {
             $message = "$($_.Exception.Message)" -replace '[\r\n]+', ' | '
             Write-Output "::error title=portable-zip::$message"
