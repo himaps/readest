@@ -10,6 +10,10 @@
 # Android, macOS, Linux x86_64, AppImage, docker, nix and nightly builds are
 # intentionally absent to keep Actions usage low.
 #
+# A tag whose name ends in `-win` (v0.12.26-fork20-win, for example) runs the
+# Windows leg only, so work on that job does not rebuild and replace the deb
+# every time.
+#
 # The Windows build is self-contained: it ships a copy of the WebView2
 # runtime next to the exe (Tauri's fixedRuntime install mode). A Windows 10
 # machine still reported a missing WebView2 runtime when the app started,
@@ -18,10 +22,13 @@
 # value is non-empty, while the app asks the WebView2 loader to find a
 # usable runtime; what kept the loader from finding it on that machine was
 # never established. The bundled copy takes the machine's own WebView2 out
-# of the picture entirely. The runtime is staged from the runner image
-# before the build; the finished setup is then installed silently and
-# started once, and only a build that really came up on the bundled runtime
-# reaches the release.
+# of the picture entirely. It is Microsoft's official Fixed Version package:
+# before the build the job takes the newest x64 one from the JSON list
+# behind Microsoft's download page, unpacks it and drops every locale pack
+# but the languages Readest ships (Chromium falls back to en-US for the
+# rest). The finished setup is then installed silently and started once,
+# and only a build that really came up on the bundled runtime reaches the
+# release.
 #
 # The deb is compiled inside an ubuntu:20.04 container on a native arm64
 # runner, so every binary we build caps at GLIBC_2.31 (the Kylin V10 SP1
@@ -106,7 +113,7 @@ jobs:
   # ---- Kylin V10 SP1 (glibc 2.31) aarch64 deb ------------------------------
   build-kylin-deb:
     needs: prepare-release
-    if: needs.prepare-release.outputs.kylin_present == 'false'
+    if: needs.prepare-release.outputs.kylin_present == 'false' && !endsWith(github.ref_name, '-win')
     permissions:
       contents: read
     runs-on: ubuntu-24.04-arm
@@ -602,6 +609,157 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The Windows build is self-contained: the app carries its own WebView2
+      # runtime (see the note at the top of this file). The step needs nothing
+      # but the checkout, so it runs first and fails within a minute if it must.
+      - name: stage the WebView2 runtime that ships inside the app
+        id: webview2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # robocopy reports "files copied" as exit code 1
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ProgressPreference = 'SilentlyContinue'
+
+          # Job logs need auth to read, check-run annotations are public: every
+          # failure of this step goes out as ::error:: lines.
+          function Write-Annotation($level, $title, $text) {
+            $line = "$text" -replace '[\r\n]+', ' | '
+            if ($line.Length -gt 280) { $line = $line.Substring(0, 280) }
+            Write-Output "::$level title=$title::$line"
+          }
+
+          # The download link is read out of a JSON response, so it is not
+          # taken at face value: https only, exactly the host Microsoft serves
+          # the package from, and nothing that resolves into loopback, private
+          # or reserved address space.
+          function Assert-SafeUrl($url, $allowedHost) {
+            $uri = $null
+            if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri)) { throw "not an absolute URL: $url" }
+            if ($uri.Scheme -ne 'https') { throw "only https is allowed, not $($uri.Scheme): $url" }
+            $hostName = $uri.Host.ToLowerInvariant()
+            if ($hostName -ne $allowedHost) { throw "unexpected host ${hostName} in ${url}" }
+            foreach ($address in [Net.Dns]::GetHostAddresses($hostName)) {
+              if (Test-BlockedAddress $address) { throw "${hostName} resolves into blocked address space: $address" }
+            }
+          }
+
+          function Test-BlockedAddress($address) {
+            if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+            $bytes = $address.GetAddressBytes()
+            if ($address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) {
+              return ($bytes[0] -eq 0) -or ($bytes[0] -eq 10) -or ($bytes[0] -eq 127) -or
+                ($bytes[0] -eq 169 -and $bytes[1] -eq 254) -or
+                ($bytes[0] -eq 172 -and $bytes[1] -ge 16 -and $bytes[1] -le 31) -or
+                ($bytes[0] -eq 192 -and $bytes[1] -eq 168) -or ($bytes[0] -ge 224)
+            }
+            # loopback and unspecified, link-local, site-local, multicast, unique local (fc00::/7)
+            $unspecified = -not ($bytes | Where-Object { $_ -ne 0 })
+            return $address.IsIPv6Loopback -or $unspecified -or $address.IsIPv6LinkLocal -or
+              $address.IsIPv6SiteLocal -or $address.IsIPv6Multicast -or (($bytes[0] -band 0xFE) -eq 0xFC)
+          }
+
+          try {
+            $api = 'https://developer.microsoft.com/microsoft-edge/api/webview2'
+            $downloadHost = 'msedge.sf.dl.delivery.mp.microsoft.com'
+            Assert-SafeUrl $api 'developer.microsoft.com'
+            # The list Microsoft's download page fills its version dropdown
+            # from: the newest Fixed Version packages, one direct link per
+            # architecture. It is not a documented API: if it ever changes
+            # shape, this step fails instead of shipping something else.
+            $releases = Invoke-RestMethod -Uri $api -Headers @{ Accept = 'application/json' }
+            $release = $releases |
+              Where-Object { $_.version -match '^\d+(\.\d+){3}$' } |
+              Sort-Object { [version]$_.version } |
+              Select-Object -Last 1
+            if (-not $release) { throw "no Fixed Version release listed at $api" }
+            $url = ($release.builds | Where-Object { $_.architecture -eq 'x64' } | Select-Object -First 1).url
+            if (-not $url) { throw "release $($release.version) lists no x64 build" }
+            Assert-SafeUrl $url $downloadHost
+            Write-Output "WebView2 Fixed Version $($release.version) x64"
+
+            $cab = Join-Path $env:RUNNER_TEMP "Microsoft.WebView2.FixedVersionRuntime.$($release.version).x64.cab"
+            # HttpClient rather than Invoke-WebRequest: the latter trips over
+            # its own response parsing on Windows PowerShell 5.1, and it would
+            # follow a redirect to a host that was never checked.
+            Add-Type -AssemblyName System.Net.Http
+            $handler = New-Object Net.Http.HttpClientHandler
+            $handler.AllowAutoRedirect = $false
+            $client = New-Object Net.Http.HttpClient $handler
+            $client.Timeout = [TimeSpan]::FromMinutes(30)
+            try {
+              $response = $client.GetAsync($url, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+              try {
+                if (-not $response.IsSuccessStatusCode) { throw "the download answered $([int]$response.StatusCode): $url" }
+                $expected = $response.Content.Headers.ContentLength
+                $download = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                try {
+                  $file = [IO.File]::Create($cab)
+                  try { $download.CopyTo($file) } finally { $file.Dispose() }
+                } finally { $download.Dispose() }
+              } finally { $response.Dispose() }
+            } finally { $client.Dispose() }
+            $actual = (Get-Item $cab).Length
+            if ($null -ne $expected -and $actual -ne $expected) { throw "the download is incomplete: $actual of $expected bytes" }
+            $stream = [IO.File]::OpenRead($cab)
+            try {
+              $magic = New-Object byte[] 4
+              [void]$stream.Read($magic, 0, 4)
+            } finally { $stream.Dispose() }
+            if ([Text.Encoding]::ASCII.GetString($magic) -ne 'MSCF') { throw "not a cabinet file: $cab" }
+
+            # expand.exe keeps the package's directory structure (Explorer's
+            # "extract" does not); the package unpacks into a single folder.
+            $unpacked = Join-Path $env:RUNNER_TEMP 'webview2-fixed'
+            if (Test-Path $unpacked) { Remove-Item $unpacked -Recurse -Force }
+            New-Item -ItemType Directory $unpacked | Out-Null
+            & "$env:SystemRoot\System32\expand.exe" $cab '-F:*' $unpacked | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "expand.exe exited with $LASTEXITCODE" }
+            $folders = @(Get-ChildItem $unpacked -Directory)
+            if ($folders.Count -ne 1) { throw "expected the package to unpack into one folder, found $($folders.Count)" }
+            $runtime = $folders[0].FullName
+            foreach ($file in 'msedgewebview2.exe', 'EBWebView\x64\EmbeddedBrowserWebView.dll', 'msedge.dll', 'Locales\en-US.pak') {
+              if (-not (Test-Path (Join-Path $runtime $file))) { throw "runtime ${runtime}: missing $file" }
+            }
+            # the app is going to execute these binaries
+            $signature = Get-AuthenticodeSignature (Join-Path $runtime 'msedgewebview2.exe')
+            $signer = "$($signature.SignerCertificate.Subject)"
+            if ($signature.Status -ne 'Valid' -or $signer -notmatch 'Microsoft Corporation') {
+              throw "msedgewebview2.exe is not a valid Microsoft-signed binary: $($signature.Status), $signer"
+            }
+            Remove-Item $cab -Force
+
+            $version = $release.version
+            # The folder name is what the build step hands to fixedRuntime and
+            # what the app looks for next to its own exe.
+            $staged = Join-Path $env:GITHUB_WORKSPACE 'apps\readest-app\src-tauri\WebView2Runtime'
+            robocopy $runtime $staged /E /XD Installer ResiliencyLinks /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+            # NSIS' RMDir /r leaves read-only files behind, which would break uninstall
+            Get-ChildItem $staged -Recurse -File | Where-Object IsReadOnly | ForEach-Object { $_.IsReadOnly = $false }
+            # close to a gigabyte that nothing downstream needs
+            Remove-Item $unpacked -Recurse -Force -ErrorAction SilentlyContinue
+
+            # Chromium falls back to en-US when the pack for the UI language is
+            # missing, so only the languages Readest itself ships stay aboard.
+            $languages = 'ar', 'bn', 'de', 'el', 'en', 'es', 'fa', 'fr', 'he', 'hi', 'hu', 'id', 'it', 'ja', 'ka', 'ko', 'ms', 'nl', 'pl', 'pt', 'ro', 'ru', 'si', 'sl', 'sv', 'ta', 'th', 'tr', 'uk', 'vi', 'zh'
+            $locales = Join-Path $staged 'Locales'
+            Get-ChildItem $locales -File |
+              Where-Object { ($_.BaseName -split '[-_]')[0] -notin $languages } |
+              Remove-Item
+            if (-not (Test-Path (Join-Path $locales 'en-US.pak'))) { throw 'the locale trim dropped en-US.pak, which Chromium needs in order to start' }
+
+            $files = Get-ChildItem $staged -Recurse -File
+            $size = [math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB)
+            Write-Output "staged WebView2 runtime ${version}: $($files.Count) files, $size MB"
+            Write-Annotation 'notice' 'webview2-runtime' "Fixed Version ${version} x64: $($files.Count) files, $size MB after the locale trim"
+            # AppendAllText: UTF-8 on every PowerShell version (`>>` writes UTF-16 on 5.1)
+            [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version`n")
+          } catch {
+            Write-Annotation 'error' 'stage-webview2' $_.Exception.Message
+            exit 1
+          }
+
       - name: initialize git submodules
         run: git submodule update --init --recursive
 
@@ -634,74 +792,6 @@ jobs:
           echo "NEXT_PUBLIC_APP_PLATFORM=tauri" >> .env.local
           cp .env.local apps/readest-app/.env.local
 
-      # The Windows build is self-contained: the app carries its own WebView2
-      # runtime, taken from the Evergreen runtime on the runner image (see the
-      # note at the top of this file).
-      - name: stage the WebView2 runtime that ships inside the app
-        id: webview2
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # robocopy reports "files copied" as exit code 1
-          $PSNativeCommandUseErrorActionPreference = $false
-          $ProgressPreference = 'SilentlyContinue'
-
-          $guid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-          $root = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeWebView\Application'
-          $registration = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$guid"
-
-          function Get-RuntimeVersion {
-            $pv = (Get-ItemProperty $registration -ErrorAction SilentlyContinue).pv
-            if ($pv -and $pv -ne '0.0.0.0') { return $pv }
-            # not registered machine-wide: the newest version folder that looks complete
-            Get-ChildItem $root -Directory -ErrorAction SilentlyContinue |
-              Where-Object { Test-Path (Join-Path $_.FullName 'EBWebView\x64\EmbeddedBrowserWebView.dll') } |
-              Sort-Object { [version]$_.Name } |
-              Select-Object -Last 1 -ExpandProperty Name
-          }
-
-          $version = Get-RuntimeVersion
-          if (-not $version) {
-            Write-Output 'no Evergreen WebView2 runtime on the runner image: installing it'
-            $installer = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
-            Invoke-WebRequest 'https://go.microsoft.com/fwlink/?linkid=2124701' -OutFile $installer
-            $process = Start-Process $installer -ArgumentList '/silent', '/install' -PassThru
-            if (-not $process.WaitForExit(600000)) { $process.Kill(); throw 'the WebView2 runtime installer timed out' }
-            if ($process.ExitCode -ne 0) { throw "the WebView2 runtime installer exited with $($process.ExitCode)" }
-            $version = Get-RuntimeVersion
-          }
-          if (-not $version) { throw "no complete WebView2 runtime found under $root" }
-
-          $source = Join-Path $root $version
-          foreach ($file in 'msedgewebview2.exe', 'EBWebView\x64\EmbeddedBrowserWebView.dll', 'msedge.dll', 'Locales\en-US.pak') {
-            if (-not (Test-Path (Join-Path $source $file))) { throw "runtime ${source}: missing $file" }
-          }
-
-          # Installer and ResiliencyLinks belong to EdgeUpdate (setup.exe and
-          # its repair copies); no browser process reads them. The folder name
-          # is what the build step hands to fixedRuntime and what the app
-          # looks for next to its own exe.
-          $staged = Join-Path $env:GITHUB_WORKSPACE 'apps\readest-app\src-tauri\WebView2Runtime'
-          robocopy $source $staged /E /XD Installer ResiliencyLinks /NFL /NDL /NJH /NJS /NP | Out-Null
-          if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
-          # NSIS' RMDir /r leaves read-only files behind, which would break uninstall
-          Get-ChildItem $staged -Recurse -File | Where-Object IsReadOnly | ForEach-Object { $_.IsReadOnly = $false }
-
-          # Chromium falls back to en-US when the pack for the UI language is
-          # missing, so only the languages Readest itself ships stay aboard.
-          $languages = 'ar', 'bn', 'de', 'el', 'en', 'es', 'fa', 'fr', 'he', 'hi', 'hu', 'id', 'it', 'ja', 'ka', 'ko', 'ms', 'nl', 'pl', 'pt', 'ro', 'ru', 'si', 'sl', 'sv', 'ta', 'th', 'tr', 'uk', 'vi', 'zh'
-          $locales = Join-Path $staged 'Locales'
-          Get-ChildItem $locales -File |
-            Where-Object { ($_.BaseName -split '[-_]')[0] -notin $languages } |
-            Remove-Item
-          if (-not (Test-Path (Join-Path $locales 'en-US.pak'))) { throw 'the locale trim dropped en-US.pak, which Chromium needs in order to start' }
-
-          $files = Get-ChildItem $staged -Recurse -File
-          $size = [math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB)
-          Write-Output "staged WebView2 runtime ${version}: $($files.Count) files, $size MB"
-          # AppendAllText: UTF-8 on every PowerShell version (`>>` writes UTF-16 on 5.1)
-          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version`n")
-
       - name: build the NSIS installer
         shell: bash
         env:
@@ -730,28 +820,34 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
 
-          $setup = (Resolve-Path "target\x86_64-pc-windows-msvc\release\bundle\nsis\Readest_${env:VERSION}_x64-setup.exe").Path
-          $requested = Join-Path $env:RUNNER_TEMP 'readest-install'
-          $process = Start-Process -FilePath $setup -ArgumentList '/S', "/D=$requested" -PassThru
-          if (-not $process.WaitForExit(900000)) { $process.Kill(); throw 'the installer did not finish in 15 minutes' }
-          if ($process.ExitCode -ne 0) { throw "the installer exited with $($process.ExitCode)" }
+          # Job logs need auth to read; annotations are public (see the staging step)
+          try {
+            $setup = (Resolve-Path "target\x86_64-pc-windows-msvc\release\bundle\nsis\Readest_${env:VERSION}_x64-setup.exe").Path
+            $requested = Join-Path $env:RUNNER_TEMP 'readest-install'
+            $process = Start-Process -FilePath $setup -ArgumentList '/S', "/D=$requested" -PassThru
+            if (-not $process.WaitForExit(900000)) { $process.Kill(); throw 'the installer did not finish in 15 minutes' }
+            if ($process.ExitCode -ne 0) { throw "the installer exited with $($process.ExitCode)" }
 
-          # /D= is only a request: a location remembered from an earlier
-          # install would win, so take the one the installer registered.
-          $dir = $requested
-          foreach ($hive in 'HKCU', 'HKLM') {
-            $registered = (Get-ItemProperty "${hive}:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Readest" -ErrorAction SilentlyContinue).InstallLocation
-            if ($registered) { $dir = $registered.Trim('"'); break }
+            # /D= is only a request: a location remembered from an earlier
+            # install would win, so take the one the installer registered.
+            $dir = $requested
+            foreach ($hive in 'HKCU', 'HKLM') {
+              $registered = (Get-ItemProperty "${hive}:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Readest" -ErrorAction SilentlyContinue).InstallLocation
+              if ($registered) { $dir = $registered.Trim('"'); break }
+            }
+            $expected = 'readest.exe', 'WebView2Runtime\msedgewebview2.exe', 'WebView2Runtime\EBWebView\x64\EmbeddedBrowserWebView.dll', 'WebView2Runtime\Locales\en-US.pak'
+            $missing = $expected | Where-Object { -not (Test-Path (Join-Path $dir $_)) }
+            if ($missing) {
+              $landed = (Get-ChildItem $requested, $dir -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name -Unique) -join ', '
+              throw "the installed app under $dir is missing: $($missing -join ', '); files present: $landed"
+            }
+            Write-Output "installed to ${dir}"
+            [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "dir=$dir`n")
+          } catch {
+            $message = "$($_.Exception.Message)" -replace '[\r\n]+', ' | '
+            Write-Output "::error title=install-check::$message"
+            exit 1
           }
-          $expected = 'readest.exe', 'WebView2Runtime\msedgewebview2.exe', 'WebView2Runtime\EBWebView\x64\EmbeddedBrowserWebView.dll', 'WebView2Runtime\Locales\en-US.pak'
-          $missing = $expected | Where-Object { -not (Test-Path (Join-Path $dir $_)) }
-          if ($missing) {
-            Write-Output "installer exited successfully, but this is what landed under ${dir}:"
-            Get-ChildItem $dir -ErrorAction SilentlyContinue | ForEach-Object { Write-Output "  $($_.Name)" }
-            throw "the installed app is missing: $($missing -join ', ')"
-          }
-          Write-Output "installed to ${dir}"
-          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "dir=$dir`n")
 
       - name: smoke test - the installed app must start on the bundled runtime
         shell: pwsh
@@ -773,33 +869,49 @@ jobs:
           # The app is only up when WebView2 browser processes are running from
           # the bundled folder. A host still alive without them is sitting on
           # an error dialog, so "the process exists" proves nothing.
-          $hostProcess = Start-Process -FilePath $app -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+          # Job logs need auth to read; annotations are public (see the staging step).
           try {
-            $deadline = (Get-Date).AddSeconds(150)
-            $webviews = @()
-            while ((Get-Date) -lt $deadline) {
-              Start-Sleep -Seconds 3
-              $webviews = @(Get-BundledWebViewProcesses)
-              if ($webviews.Count -gt 0) { break }
-              $hostProcess.Refresh()
-              if ($hostProcess.HasExited) { break }
-            }
-            if ($webviews.Count -eq 0) {
-              $hostProcess.Refresh()
-              $state = if ($hostProcess.HasExited) { "it exited with code $($hostProcess.ExitCode)" } else { 'it is still running without a webview' }
-              Write-Output "::error title=smoke-test::the installed app did not start on the bundled WebView2 runtime: $state"
-              foreach ($log in $stdout, $stderr) {
-                if (Test-Path $log) { Get-Content $log -Tail 15 | ForEach-Object { Write-Output "::error title=smoke-test::$_" } }
+            $hostProcess = Start-Process -FilePath $app -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            try {
+              $deadline = (Get-Date).AddSeconds(150)
+              $webviews = @()
+              while ((Get-Date) -lt $deadline) {
+                Start-Sleep -Seconds 3
+                $webviews = @(Get-BundledWebViewProcesses)
+                if ($webviews.Count -gt 0) { break }
+                $hostProcess.Refresh()
+                if ($hostProcess.HasExited) { break }
               }
-              exit 1
+              if ($webviews.Count -eq 0) {
+                $hostProcess.Refresh()
+                $state = if ($hostProcess.HasExited) { "it exited with code $($hostProcess.ExitCode)" } else { 'it is still running without a webview' }
+                Write-Output "::error title=smoke-test::the installed app did not start on the bundled WebView2 runtime: $state"
+                # the app up on some other runtime would mean the override did not take
+                $elsewhere = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.ExecutablePath } | Select-Object -ExpandProperty ExecutablePath -Unique)
+                if ($elsewhere.Count -gt 0) { Write-Output "::error title=smoke-test-runtime::WebView2 is running from elsewhere instead: $($elsewhere -join ', ')" }
+                $number = 0
+                foreach ($log in $stdout, $stderr) {
+                  if (Test-Path $log) {
+                    Get-Content $log -Tail 8 | ForEach-Object {
+                      $number++
+                      Write-Output "::notice title=smoke-test-log-$number::$_"
+                    }
+                  }
+                }
+                exit 1
+              }
+              Write-Output "smoke test passed: the app runs on $($webviews[0].ExecutablePath) ($($webviews.Count) browser processes)"
             }
-            Write-Output "smoke test passed: the app runs on $($webviews[0].ExecutablePath) ($($webviews.Count) browser processes)"
-          }
-          finally {
-            $hostProcess.Refresh()
-            if (-not $hostProcess.HasExited) { Stop-Process -Id $hostProcess.Id -Force }
-            Start-Sleep -Seconds 2
-            Get-BundledWebViewProcesses | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            finally {
+              $hostProcess.Refresh()
+              if (-not $hostProcess.HasExited) { Stop-Process -Id $hostProcess.Id -Force }
+              Start-Sleep -Seconds 2
+              Get-BundledWebViewProcesses | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            }
+          } catch {
+            $message = "$($_.Exception.Message)" -replace '[\r\n]+', ' | '
+            Write-Output "::error title=smoke-test::$message"
+            exit 1
           }
 
       - name: pack the portable zip from the installed files
@@ -816,24 +928,31 @@ jobs:
           # for WebView2Runtime next to its own exe, so the portable build is
           # the installed tree in a zip. The uninstaller is the one installer
           # specific file; everything else goes in under a Readest\ folder.
-          $installDir = $env:INSTALL_DIR.TrimEnd('\')
-          $zip = Join-Path (Resolve-Path 'target\x86_64-pc-windows-msvc\release').Path "Readest_${env:VERSION}_x64-portable.zip"
-          $archive = [System.IO.Compression.ZipFile]::Open($zip, 'Create')
+          # Job logs need auth to read; annotations are public (see the staging step).
           try {
-            Get-ChildItem $installDir -Recurse -File |
-              Where-Object { $_.Name -notlike 'uninstall*' } |
-              ForEach-Object {
-                $relative = $_.FullName.Substring($installDir.Length).TrimStart('\').Replace('\', '/')
-                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                  $archive, $_.FullName, "Readest/$relative", [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
-              }
-          }
-          finally { $archive.Dispose() }
+            $installDir = $env:INSTALL_DIR.TrimEnd('\')
+            $zip = Join-Path (Resolve-Path 'target\x86_64-pc-windows-msvc\release').Path "Readest_${env:VERSION}_x64-portable.zip"
+            $archive = [System.IO.Compression.ZipFile]::Open($zip, 'Create')
+            try {
+              Get-ChildItem $installDir -Recurse -File |
+                Where-Object { $_.Name -notlike 'uninstall*' } |
+                ForEach-Object {
+                  $relative = $_.FullName.Substring($installDir.Length).TrimStart('\').Replace('\', '/')
+                  [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $archive, $_.FullName, "Readest/$relative", [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+                }
+            }
+            finally { $archive.Dispose() }
 
-          $check = [System.IO.Compression.ZipFile]::OpenRead($zip)
-          try { $entries = $check.Entries.Count } finally { $check.Dispose() }
-          $size = [math]::Round((Get-Item $zip).Length / 1MB)
-          Write-Output "portable zip: ${zip} (${entries} entries, $size MB)"
+            $check = [System.IO.Compression.ZipFile]::OpenRead($zip)
+            try { $entries = $check.Entries.Count } finally { $check.Dispose() }
+            $size = [math]::Round((Get-Item $zip).Length / 1MB)
+            Write-Output "portable zip: ${zip} (${entries} entries, $size MB)"
+          } catch {
+            $message = "$($_.Exception.Message)" -replace '[\r\n]+', ' | '
+            Write-Output "::error title=portable-zip::$message"
+            exit 1
+          }
 
       - name: upload the installer and the portable zip to the release
         shell: bash
